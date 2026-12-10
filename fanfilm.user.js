@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FanFilm
 // @namespace    http://tampermonkey.net/
-// @version      0.2.20261205.2
+// @version      0.2.20261210.2
 // @description  Web service
 // @author       kpl-team
 // @match        http*://imdb.com/*
@@ -40,7 +40,12 @@ const fanfilmTagSize = 32;
 const fanfilmBlockSize = 32;
 var fanfilmRoot;
 var fanfilmMessageTimer = null;
+var fanfilmMessageAuto = false;  // the message shown is of a sending in the background (`fanfilmMessage()`)
 const fanfilmMessageHideInterval = 4000;
+// The time limit of a request (ms); of an action of the user (`fanfilmAskTimeout`) long: Tampermonkey counts it down in its tab asking for
+// the access to a new address (a minute at most, then it refuses), a Kodi off or a wrong address fails at once anyway.
+const fanfilmTimeout = 30000;
+const fanfilmAskTimeout = 5 * 60 * 1000;
 // The check of the cookies (a change sent), the check of the Kodi of this computer and of a failed sending (sent again), ms.
 const fanfilmUpdateInterval = 5000;
 const fanfilmRecheckInterval = 60000;
@@ -51,6 +56,17 @@ const fanfilmOnServerPage = typeof document !== 'undefined' && document.querySel
 // Zmienne do śledzenia statusu wysyłania
 var fanfilmSendResults = {};
 var fanfilmSendWarning = '';  // the warning of a FanFilm answer (shown in the status)
+// The statuses of a target a new pairing ("Connect") answers: no access, a failed check of the connection (`fanfilmFailure()`).
+const fanfilmPairStatuses = ['locked', 'seal'];
+// The errors of a failed check of a connection: a content Kodi did not open (`seal`), an answer not of this connection - changed on its
+// way (a proxy), another server at its address, wrong in this browser. Never by themselves away; a new pairing at most ("Connect").
+const fanfilmCheckErrors = ['seal', 'broken seal', 'answer not sealed'];
+// The statuses of a target waiting for the user, their cause told: refused by Tampermonkey ("Try again"), a failed check ("Connect");
+// first a page of http:// (the site by https://: of the page, never kept as the status of a target).
+const fanfilmUserStatuses = ['insecure', 'blocked-always', 'blocked', 'seal'];
+var fanfilmInsecure = false;  // this page is of http:// (a failure 'insecure' told): nothing sent in the background
+var fanfilmSendByUser = false;  // a sending of the results is of the user (else in the background: its messages never cover another one)
+var fanfilmSendError = '';  // an error of this script while sending (shown in the status: `fanfilmFailure()`)
 var fanfilmPairedNote = '';  // the pairing before the sending ("Connected to …", before its result; the result kept shown)
 var fanfilmTotalHosts = 0;
 
@@ -69,14 +85,14 @@ function T(text, values = {})
 
 // The texts of a Kodi read (`force`: again - after a pairing, after the first sending of a page; else only when none are kept), the widget
 // shown in them; an older FanFilm answers the texts alone. The answer of the Kodi ({status, json}; `/texts` of an older FanFilm: 404),
-// null: no connection (no error: the check of the Kodi of this computer) or nothing read.
-async function fanfilmLoadTexts(target, force = false)
+// `{failure}`: no connection (`fanfilmFailure()`; no error: the check of the Kodi of this computer), null: nothing read.
+async function fanfilmLoadTexts(target, force = false, timeout = fanfilmTimeout)
 {
     if (!target || !force && Object.keys(fanfilmText.texts).length)
         return null;
     try {
         // public: never signed - the access kept may be gone (unpaired in Kodi: 401), the texts come anyway
-        const answer = await fanfilmRequest({host: target.host, tls: target.tls}, 'GET', '/texts');
+        const answer = await fanfilmRequest({host: target.host, tls: target.tls}, 'GET', '/texts', undefined, true, null, timeout);
         if (answer.status !== 200 || !answer.json) {
             console.log('[FanFilm] Texts:', target.host, answer.status);
             return answer;
@@ -89,7 +105,7 @@ async function fanfilmLoadTexts(target, force = false)
         return answer;
     } catch (err) {
         console.log('[FanFilm] Texts:', target.host, err);
-        return null;
+        return {failure: err};  // no answer (`fanfilmFailure()`)
     }
 }
 
@@ -268,7 +284,7 @@ async function fanfilmCheckLocal()
 {
     const answer = await fanfilmLoadTexts({host: fanfilmLocalHost}, true);
     const targets = fanfilmTargets();
-    if (fanfilmLocalTarget(targets, !!answer, answer && answer.json && answer.json.instance)) {
+    if (fanfilmLocalTarget(targets, !!answer && !answer.failure, answer && answer.json && answer.json.instance)) {
         fanfilmSaveTargets(targets);
         if (!targets.some(target => target.host === fanfilmLocalHost))
             fanfilmSetLast({host: fanfilmLocalHost}, '');  // removed: no old result when it is back
@@ -282,7 +298,7 @@ async function fanfilmCheckLocal()
 // the cookies of this site sent again (quietly) to a target whose sending of them failed (the Kodi was off); not while a pairing shows.
 async function fanfilmRecheck()
 {
-    if (fanfilmPairing.host)
+    if (fanfilmPairing.host || fanfilmInsecure)
         return;
     if (!fanfilmTargets().some(target => target.host === fanfilmLocalHost))
         await fanfilmCheckLocal();
@@ -313,7 +329,7 @@ async function fanfilmLogout(target)
     if (!target || !target.key || !target.device)
         return true;
     try {
-        const answer = await fanfilmRequest(target, 'POST', '/pair/logout', {});
+        const answer = await fanfilmRequest(target, 'POST', '/pair/logout');  // no content: no seal (one failing its check too)
         return answer.status === 200 || answer.status === 401;
     } catch (err) {
         return false;
@@ -329,7 +345,7 @@ function fanfilmOldTarget(info)
 }
 
 // Add a FanFilm paired by its page (or by a code, a request): the target of the same FanFilm (its ID, else its host) is updated,
-// the others are kept (a new address of the same Kodi replaces its old one).
+// the others are kept (a new address of the same Kodi replaces its old one), but one of its address (another Kodi there before).
 function fanfilmUpsertTarget(targets, info)
 {
     const host = fanfilmHostPort(info.host);
@@ -340,17 +356,41 @@ function fanfilmUpsertTarget(targets, info)
     }
     Object.assign(target, {host: host, id: info.instance || target.id, name: info.name || target.name, key: info.key,
                            device: info.device ? info.device.id : target.device, tls: !!info.tls, offset: 0});
+    for (let i = targets.length - 1; i >= 0; i--)  // one target of an address: an old one there (another Kodi ID: a new install) gives way
+        if (targets[i] !== target && fanfilmSameHost(targets[i].host, host))
+            targets.splice(i, 1);
     return targets;
+}
+
+// The bytes copied into an array of this script: the sandbox of Tampermonkey in Firefox (`@sandbox DOM`) sees an array or a buffer of
+// the page (`TextEncoder`, `crypto`) over Xray, where reading its bytes throws ("Accessing TypedArray data over Xrays ... forbidden").
+function fanfilmBytes(data)
+{
+    return new Uint8Array(new Uint8Array(data));
+}
+
+// The UTF-8 bytes of a text (`fanfilmBytes()`).
+function fanfilmUtf8(text)
+{
+    return fanfilmBytes(fanfilmEncoder.encode(text));
+}
+
+// Random bytes (an array of this script, never one of the page: see `fanfilmBytes()`).
+function fanfilmRandom(size)
+{
+    const out = new Uint8Array(size);
+    crypto.getRandomValues(out);
+    return out;
 }
 
 function fanfilmHex(buffer)
 {
-    return Array.from(new Uint8Array(buffer), b => b.toString(16).padStart(2, '0')).join('');
+    return Array.from(fanfilmBytes(buffer), b => b.toString(16).padStart(2, '0')).join('');
 }
 
 function fanfilmBase64(buffer)
 {
-    return btoa(String.fromCharCode(...new Uint8Array(buffer)));
+    return btoa(String.fromCharCode(...fanfilmBytes(buffer)));
 }
 
 function fanfilmFromBase64(text)
@@ -380,12 +420,20 @@ function fanfilmU32(n)
     return Uint8Array.of(n >>> 24, (n >>> 16) & 255, (n >>> 8) & 255, n & 255);
 }
 
-// HMAC-SHA256 of the data by a key (WebCrypto: this script runs on HTTPS pages; an empty key is the zeros of its block, as HMAC pads it).
+// The WebCrypto of the page: none on a page of http:// (only of a secure one: https), thrown as 'insecure' (`fanfilmFailure()`).
+function fanfilmSubtle()
+{
+    if (typeof crypto === 'undefined' || !crypto.subtle)
+        throw new Error('insecure');
+    return crypto.subtle;
+}
+
+// HMAC-SHA256 of the data by a key (WebCrypto: `fanfilmSubtle()`; an empty key is the zeros of its block, as HMAC pads it).
 async function fanfilmHmac(key, data)
 {
-    const subtle = crypto.subtle;
+    const subtle = fanfilmSubtle();
     const imported = await subtle.importKey('raw', key.length ? key : new Uint8Array(32), {name: 'HMAC', hash: 'SHA-256'}, false, ['sign']);
-    return new Uint8Array(await subtle.sign('HMAC', imported, data));
+    return fanfilmBytes(await subtle.sign('HMAC', imported, data));
 }
 
 // HKDF-SHA256 (RFC 5869), as FanFilm/lib/service/web_crypto.py.
@@ -403,13 +451,13 @@ async function fanfilmHkdf(material, salt, info, length = 32)
 // The key of the device paired by the key of its pairing.
 function fanfilmDeviceKey(pairing)
 {
-    return fanfilmHkdf(pairing, new Uint8Array(0), fanfilmEncoder.encode('device'));
+    return fanfilmHkdf(pairing, new Uint8Array(0), fanfilmUtf8('device'));
 }
 
 async function fanfilmSealKeys(key)
 {
     const none = new Uint8Array(0);
-    return [await fanfilmHkdf(key, none, fanfilmEncoder.encode('seal enc')), await fanfilmHkdf(key, none, fanfilmEncoder.encode('seal mac'))];
+    return [await fanfilmHkdf(key, none, fanfilmUtf8('seal enc')), await fanfilmHkdf(key, none, fanfilmUtf8('seal mac'))];
 }
 
 // The stream of a seal: HMAC-SHA256 of the nonce and of the number of the block (4 bytes, big-endian).
@@ -424,7 +472,7 @@ async function fanfilmStream(key, nonce, size)
 
 function fanfilmTag(key, direction, binding, nonce, sealed)
 {
-    return fanfilmHmac(key, fanfilmConcat(fanfilmEncoder.encode(direction), fanfilmU32(binding.length), binding, nonce, sealed));
+    return fanfilmHmac(key, fanfilmConcat(fanfilmUtf8(direction), fanfilmU32(binding.length), binding, nonce, sealed));
 }
 
 // The seal of the data by the key, bound to the binding and the direction ('req', 'res'): base64 of nonce, ciphertext, tag
@@ -432,7 +480,7 @@ function fanfilmTag(key, direction, binding, nonce, sealed)
 async function fanfilmSeal(key, data, binding, direction, nonce)
 {
     const [enc, mac] = await fanfilmSealKeys(key);
-    nonce = nonce || crypto.getRandomValues(new Uint8Array(fanfilmNonceSize));
+    nonce = nonce || fanfilmRandom(fanfilmNonceSize);
     const stream = await fanfilmStream(enc, nonce, data.length);
     const sealed = data.map((byte, i) => byte ^ stream[i]);
     return fanfilmBase64(fanfilmConcat(nonce, sealed, await fanfilmTag(mac, direction, binding, nonce, sealed)));
@@ -459,7 +507,7 @@ async function fanfilmUnseal(key, text, binding, direction)
 // The time of a signature: seconds with a random end (two requests of one second are never signed alike).
 function fanfilmStamp(offset)
 {
-    const [high, low] = crypto.getRandomValues(new Uint8Array(2));
+    const [high, low] = fanfilmRandom(2);
     return `${(Date.now() / 1000 + (offset || 0)).toFixed(3)}${String(((high << 8) | low) % 1000).padStart(3, '0')}`;
 }
 
@@ -467,16 +515,16 @@ function fanfilmStamp(offset)
 // "<METHOD>\n<path>\n<time>\n<SHA-256 of the body, hex>" - the key itself never goes over the network.
 async function fanfilmSignature(key, method, path, stamp, body)
 {
-    const bodyHash = fanfilmHex(await crypto.subtle.digest('SHA-256', fanfilmEncoder.encode(body || '')));
-    return fanfilmBase64(await fanfilmHmac(fanfilmFromHex(key), fanfilmEncoder.encode(`${method.toUpperCase()}\n${path}\n${stamp}\n${bodyHash}`)));
+    const bodyHash = fanfilmHex(await fanfilmSubtle().digest('SHA-256', fanfilmUtf8(body || '')));
+    return fanfilmBase64(await fanfilmHmac(fanfilmFromHex(key), fanfilmUtf8(`${method.toUpperCase()}\n${path}\n${stamp}\n${bodyHash}`)));
 }
 
 // A new key agreement of a pairing with a FanFilm (X25519): its ID and the key of its seals; an error (its `status`) if refused.
 async function fanfilmAgree(host)
 {
-    const secret = crypto.getRandomValues(new Uint8Array(32));
+    const secret = fanfilmRandom(32);
     const own = fanfilmNacl.scalarMult.base(secret);
-    const answer = await fanfilmRequest({host: host}, "POST", "/pair/key", {key: fanfilmBase64(own)});
+    const answer = await fanfilmRequest({host: host}, "POST", "/pair/key", {key: fanfilmBase64(own)}, true, null, fanfilmAskTimeout);
     if (answer.status !== 200) {
         const error = new Error(`key agreement: ${answer.status}`);
         error.status = answer.status;
@@ -494,12 +542,13 @@ async function fanfilmPairingKey(secret, own, server, sid)
     if (!shared.some(byte => byte)) {
         throw new Error('no key agreement');
     }
-    return fanfilmHkdf(shared, fanfilmConcat(own, server, fanfilmEncoder.encode(sid)), fanfilmEncoder.encode('pair'));
+    return fanfilmHkdf(shared, fanfilmConcat(own, server, fanfilmUtf8(sid)), fanfilmUtf8('pair'));
 }
 
 // A request to a FanFilm: {status, json}. A paired target signs it and seals its content and answer by the key of its device; a request
-// of a pairing (`agreement`) seals them by the key of its agreement. A refused time of the signature corrects the clock once.
-async function fanfilmRequest(target, method, path, data, retry = true, agreement = null)
+// of a pairing (`agreement`) seals them by the key of its agreement. A refused time of the signature corrects the clock once. Failed: its
+// error, the answer of `GM.xmlHttpRequest` too (`fanfilmFailure()`).
+async function fanfilmRequest(target, method, path, data, retry = true, agreement = null, timeout = fanfilmTimeout)
 {
     let body = data === undefined ? '' : JSON.stringify(data);
     const headers = {};
@@ -507,27 +556,28 @@ async function fanfilmRequest(target, method, path, data, retry = true, agreemen
     if (target.key) {
         key = fanfilmFromHex(target.key);
         stamp = fanfilmStamp(target.offset);
-        binding = fanfilmEncoder.encode(`${method.toUpperCase()}\n${path}\n${stamp}`);
+        binding = fanfilmUtf8(`${method.toUpperCase()}\n${path}\n${stamp}`);
     } else if (agreement) {
         key = agreement.key;
-        binding = answerBinding = fanfilmEncoder.encode(`${method.toUpperCase()}\n${path}\n${agreement.sid}`);
+        binding = answerBinding = fanfilmUtf8(`${method.toUpperCase()}\n${path}\n${agreement.sid}`);
         headers["X-FF-Pair"] = agreement.sid;
     }
     if (data !== undefined) {
         headers["Content-Type"] = "application/json;charset=UTF-8";
         if (key) {
-            body = JSON.stringify({sealed: await fanfilmSeal(key, fanfilmEncoder.encode(body), binding, 'req')});
+            body = JSON.stringify({sealed: await fanfilmSeal(key, fanfilmUtf8(body), binding, 'req')});
         }
     }
     if (target.key) {
         const signature = await fanfilmSignature(target.key, method, path, stamp, body);
         Object.assign(headers, {"X-FF-Device": target.device, "X-FF-Time": stamp, "X-FF-Signature": signature});
-        answerBinding = fanfilmEncoder.encode(signature);
+        answerBinding = fanfilmUtf8(signature);
     }
     const response = await new Promise((resolve, reject) => {
         GM.xmlHttpRequest({
             method: method, url: `${target.tls ? 'https' : 'http'}://${target.host}${path}`, headers: headers,
-            ...(data === undefined ? {} : {data: body}), onload: resolve, onerror: reject, ontimeout: reject, timeout: 30000,
+            ...(data === undefined ? {} : {data: body}), onload: resolve, onerror: reject,
+            ontimeout: () => reject(new Error('timeout')), timeout: timeout,  // a Kodi hanging: no answer
         });
     });
     if (!response.status) {  // no answer (the browser or Tampermonkey did not let it through): no connection, not a refusal of FanFilm
@@ -543,6 +593,8 @@ async function fanfilmRequest(target, method, path, data, retry = true, agreemen
         json = JSON.parse(new TextDecoder().decode(await fanfilmUnseal(key, json.sealed, answerBinding, 'res')));
     } else if (json && key && response.status >= 200 && response.status < 300) {  // FanFilm seals every answer of a key
         throw new Error('answer not sealed');
+    } else if (key && response.status === 400 && json && json.error === 'seal') {  // Kodi did not open its content
+        throw new Error('seal');
     }
     if (response.status === 401 && json && json.error === 'time' && retry) {
         const targets = fanfilmTargets();
@@ -552,12 +604,13 @@ async function fanfilmRequest(target, method, path, data, retry = true, agreemen
             stored.offset = target.offset;
             fanfilmSaveTargets(targets);
         }
-        return fanfilmRequest(target, method, path, data, false, agreement);
+        return fanfilmRequest(target, method, path, data, false, agreement, timeout);
     }
     return {status: response.status, json: json};
 }
 
-// The results of the last sendings by the hosts of the targets: {status ('success', 'error', 'locked'), time, key (of the access then)}.
+// The results of the last sendings by the hosts of the targets: {status ('success', 'error', 'locked', 'seal', 'blocked', 'blocked-always', 'script'),
+// time, key (of the access then), error (the message of an error of the script)}.
 function fanfilmLasts()
 {
     return GM_getValue('ff_last', {});
@@ -565,20 +618,24 @@ function fanfilmLasts()
 
 // Remember the result of the last sending to a target (its status in the list; '' forgotten: removed). A result of another access (a
 // pairing since, its access forgotten: another key) is none.
-function fanfilmSetLast(target, status)
+function fanfilmSetLast(target, status, error = '')
 {
     const lasts = fanfilmLasts();
     if (status)
-        lasts[target.host] = {status: status, time: Date.now(), key: target.key || ''};
+        lasts[target.host] = {status: status, time: Date.now(), key: target.key || '', ...(error ? {error: error} : {})};
     else
         delete lasts[target.host];
     GM_setValue('ff_last', lasts);
 }
 
-// Show a message in the status (`keep`: until the next one - a waiting, the result of a pairing; else hidden after 4 s).
-function fanfilmMessage(cls, msg, keep = cls === 'sending')
+// Show a message in the status (`keep`: until the next one - a waiting, the result of a pairing; else hidden after 4 s). One of a sending
+// in the background (`auto`) only in an empty status or over its own: a message of the user (a refusal, the code of a pairing) stays.
+function fanfilmMessage(cls, msg, keep = cls === 'sending', auto = false)
 {
     const ffStatus = fanfilmRoot.getElementById("ff-status");
+    if (auto && ffStatus.textContent && !fanfilmMessageAuto)
+        return;
+    fanfilmMessageAuto = auto && !!msg;
     // Set message and class (type)
     ffStatus.textContent = msg;
     ffStatus.className = cls || '';
@@ -591,6 +648,7 @@ function fanfilmMessage(cls, msg, keep = cls === 'sending')
         fanfilmMessageTimer = setTimeout(() => {
             ffStatus.textContent = '';
             ffStatus.className = '';
+            fanfilmMessageAuto = false;
         }, fanfilmMessageHideInterval);
     }
 }
@@ -602,17 +660,19 @@ function fanfilmUpdateStatus() {
         return;
     }
 
-    const successes = Object.values(fanfilmSendResults).filter(result => result === 'success').length;
-    const errors = Object.values(fanfilmSendResults).filter(result => result === 'error').length;
+    const results = Object.values(fanfilmSendResults);
+    const successes = results.filter(result => result === 'success').length;
+    const errors = results.length - successes;
+    const told = fanfilmUserStatuses.find(result => results.includes(result));
 
     const note = fanfilmPairedNote ? `${fanfilmPairedNote}. ` : '';
-    const message = (cls, icon, msg) => fanfilmMessage(cls, `${icon} ${note}${msg}`, !!note);
+    const message = (cls, icon, msg) => fanfilmMessage(cls, `${icon} ${note}${msg}`, !!note, !fanfilmSendByUser);
     if (successes > 0 && errors === 0 && fanfilmSendWarning) {
         message('partial', '⚠️', fanfilmSendWarning);  // sent, but nothing usable (e.g. IMDb without at-main)
     } else if (successes > 0 && errors === 0) {
         message('success', '✅', T('Sent to Kodi'));
     } else if (errors > 0 && successes === 0) {
-        message('error', '❌', T('Sending error!'));
+        message('error', '❌', told ? fanfilmFailureText(told) : fanfilmSendError ? fanfilmFailureText('script', fanfilmSendError) : T('Sending error!'));
     } else {
         message('partial', '⚠️', T('Sent: {done}/{all}', {done: successes, all: fanfilmTotalHosts}));
     }
@@ -620,6 +680,8 @@ function fanfilmUpdateStatus() {
     fanfilmSendResults = {};
     fanfilmTotalHosts = 0;
     fanfilmSendWarning = '';
+    fanfilmSendError = '';
+    fanfilmSendByUser = false;
     fanfilmPairedNote = '';
 }
 
@@ -735,9 +797,9 @@ async function fanfilmSendOne(target, options)
     // Post cookies to FanFilm plugin
     let data = { ...cookies, forced_by_user: options.forced_by_user ? true : false};
     console.log(`[FanFilm] Sending to ${host}:`, data);
-    let status = 'error';
+    let status = 'error', error = '';
     try {
-        const answer = await fanfilmRequest(target, "POST", "/cookies", data);
+        const answer = await fanfilmRequest(target, "POST", "/cookies", data, true, null, options.forced_by_user ? fanfilmAskTimeout : fanfilmTimeout);
         console.log(`[FanFilm] Answer of ${host}:`, answer);
         if (answer.status === 200) {
             status = 'success';
@@ -749,19 +811,28 @@ async function fanfilmSendOne(target, options)
         }
     } catch (err) {
         console.error(`[FanFilm] Sending to ${host}:`, err);
+        const failure = fanfilmFailure(err);
+        status = failure === 'no-answer' ? 'error' : failure;  // blocked by Tampermonkey, an error of the script: told, "Try again"; a page of http://
+        error = failure === 'script' ? err.message : '';
     }
     if (status === 'success' && !fanfilmTextsRead)
         fanfilmLoadTexts(target, true);  // the texts of this Kodi again, once a page (another language, a newer FanFilm)
     if (!options.quiet) {  // a sending again in the background (`fanfilmRecheck()`): only its row and its status
-        fanfilmSendResults[host] = status === 'success' ? 'success' : 'error';
+        fanfilmSendResults[host] = status === 'locked' ? 'error' : status;
+        fanfilmSendError = error || fanfilmSendError;
+        fanfilmSendByUser = fanfilmSendByUser || !!options.forced_by_user;  // one of the user among the results: they cover its "Sending…"
         fanfilmUpdateStatus();
     }
-    fanfilmSetLast(target, status);
-    fanfilmRenderTargets();
-
     [sites, site, site_host] = fanfilmLoadSites(host);
-    site_host.status = status;
+    if (status === 'insecure') {  // of this page, not of the target: its row as it was, the cookies sent by a page of https://
+        fanfilmInsecure = true;
+        site_host.cookies_hash = null;
+    } else {
+        fanfilmSetLast(target, status, error);
+        site_host.status = status;
+    }
     GM_setValue('ff_sites', sites);
+    fanfilmRenderTargets();
 }
 
 async function fanfilmSendToAll(options)
@@ -772,21 +843,26 @@ async function fanfilmSendToAll(options)
     if (!options.cookies) {
         options.cookies = await fanfilmCookies(options);
     }
-    const hosts = fanfilmEnabledTargets();
-    if (!hosts.length) {
+    const enabled = fanfilmEnabledTargets();
+    const auto = !options.forced_by_user;  // a change of the cookies, not the user: its messages never cover another one
+    if (!enabled.length) {
         fanfilmPairedNote = '';
-        fanfilmMessage('error', `❌ ${T('No host set up!')}`);
+        fanfilmMessage('error', `❌ ${T('No host set up!')}`, false, auto);
         return;
     }
+    const sites = fanfilmLoadSites()[1].hosts;
+    const hosts = auto ? enabled.filter(target => !fanfilmWaitsForUser(sites[target.host])) : enabled;  // refused: "Try again" of the user
+    if (!hosts.length)
+        return;
 
     // Reset wyników i ustaw liczbę hostów
     fanfilmSendResults = {};
     fanfilmTotalHosts = hosts.length;
 
     if (hosts.length > 1) {
-        fanfilmMessage('sending', `⏳ ${T('Sending to {n} servers…', {n: hosts.length})}`);
+        fanfilmMessage('sending', `⏳ ${T('Sending to {n} servers…', {n: hosts.length})}`, true, auto);
     } else {
-        fanfilmMessage('sending', `⏳ ${T('Sending…')}`);
+        fanfilmMessage('sending', `⏳ ${T('Sending…')}`, true, auto);
     }
 
     for(const target of hosts) {
@@ -806,7 +882,7 @@ function fanfilmLastStatus(target)
 // The icon of the status of the last sending to a target (also without a key: the Kodi of this computer takes the cookies of its browser).
 function fanfilmStatusIcon(status)
 {
-    return {success: '✅', error: '❌', locked: '🔒'}[status] || '·';
+    return {success: '✅', error: '❌', script: '❌', insecure: '⚠️', locked: '🔒', seal: '⚠️', blocked: '🚫', 'blocked-always': '🚫'}[status] || '·';
 }
 
 // Draw the list of the targets (☑ sent to, name or host, status, "Połącz" without access, ✕ removed).
@@ -839,14 +915,21 @@ function fanfilmRenderTargets()
         const last = fanfilmLastStatus(target);
         const status = document.createElement('span');
         status.textContent = fanfilmStatusIcon(last);
-        status.title = {error: T('Kodi does not answer'), locked: T('No access - connect with Kodi')}[last] || '';
+        status.title = last === 'locked' ? T('No access - connect with Kodi')
+                                         : fanfilmFailureText(last === 'error' ? 'no-answer' : last, (fanfilmLasts()[target.host] || {}).error);
         row.append(check, ...(target.name ? [name] : []), address, status);
-        if (last === 'locked') {  // no access (not paired, or removed in Kodi)
+        if (fanfilmPairStatuses.includes(last)) {  // no access (not paired, or removed in Kodi), a failed check: a new pairing
             const pair = document.createElement('button');
             pair.className = 'ff-small';
             pair.textContent = T('Connect');
             pair.addEventListener('click', () => fanfilmConnect(target.host));
             row.append(pair);
+        } else if (fanfilmFailureText(last)) {  // blocked by Tampermonkey, an error of the script: sent again as by the user (its question waits long)
+            const retry = document.createElement('button');
+            retry.className = 'ff-small';
+            retry.textContent = T('Try again');
+            retry.addEventListener('click', () => fanfilmSendOne(target, {forced_by_user: true}));
+            row.append(retry);
         }
         const remove = document.createElement('button');
         remove.className = 'ff-small ff-remove';
@@ -871,10 +954,19 @@ function fanfilmChangeTarget(index, change)
     fanfilmRenderTargets();
 }
 
-// Remove a target: gone from the list at once, its device unpaired on its FanFilm after (no connection: the Kodi list keeps it - told).
+// Remove a target: gone from the list at once, its device unpaired on its FanFilm after (no connection: the Kodi list keeps it - told);
+// a paired one kept on a page of http:// (its unpairing can not be signed: the site by https:// told).
 async function fanfilmRemoveTarget(index)
 {
     const target = fanfilmTargets()[index];
+    if (target && target.key) {
+        try {
+            fanfilmSubtle();
+        } catch (err) {
+            fanfilmMessage('error', `❌ ${fanfilmErrorText(err)}`);
+            return;
+        }
+    }
     fanfilmChangeTarget(index, null);
     if (target)
         fanfilmSetLast(target, '');
@@ -891,7 +983,7 @@ async function fanfilmConnect(host)
     host = fanfilmHostPort(host);
     const index = fanfilmTargets().findIndex(t => t.host === host);
     const target = fanfilmTargets()[index];
-    if (target && fanfilmLastStatus(target) !== 'locked') {
+    if (target && !fanfilmPairStatuses.includes(fanfilmLastStatus(target))) {
         fanfilmHidePairing();
         fanfilmRoot.getElementById("ff-add").value = '';
         fanfilmUpdateButtons();
@@ -899,12 +991,12 @@ async function fanfilmConnect(host)
         fanfilmSendToAll({forced_by_user: true});
         return;
     }
-    fanfilmShowPairing(host);
-    const answer = await fanfilmLoadTexts(target || {host: host}, true);
+    fanfilmShowPairing(host, !target);
+    const answer = await fanfilmLoadTexts(target || {host: host}, true, fanfilmAskTimeout);
     if (fanfilmPairing.host !== host)  // cancelled meanwhile
         return;
-    if (!answer) {  // no connection (a typo, Kodi off): told at once, no request waiting for it again
-        fanfilmMessage('error', `❌ ${T('No connection with Kodi')}`);
+    if (!answer || answer.failure) {  // no connection (a typo, Kodi off, blocked by Tampermonkey): told at once, no request waiting for it again
+        fanfilmMessage('error', `❌ ${answer && answer.failure ? fanfilmErrorText(answer.failure) : fanfilmFailureText('no-answer')}`);
         fanfilmHidePairing();
         return;
     }
@@ -925,7 +1017,7 @@ function fanfilmConnectField()
 var fanfilmPairing = {host: '', request: null};
 
 // The panel of a pairing shown ("Send" hidden meanwhile; the code from the TV behind its link).
-function fanfilmShowPairing(host)
+function fanfilmShowPairing(host, ask = false)
 {
     if (fanfilmPairing.request) {
         fanfilmPairing.request.stopped = true;
@@ -936,7 +1028,8 @@ function fanfilmShowPairing(host)
     fanfilmRoot.getElementById("ff-pair-code-box").style.display = 'none';
     fanfilmRoot.getElementById("ff-pair").style.display = 'block';
     fanfilmRoot.getElementById("ff-send").style.display = 'none';
-    fanfilmMessage('sending', `⏳ ${T('Asking Kodi for access…')}`);
+    // a new address (`ask`): Tampermonkey asks for it in its tab first
+    fanfilmMessage('sending', `⏳ ${T('Asking Kodi for access…')}${ask ? ` ${T('Tampermonkey may ask in a new tab: choose “Always allow”.')}` : ''}`);
 }
 
 // A request withdrawn (its window in Kodi gone): no answer needed, no connection told nowhere.
@@ -990,13 +1083,51 @@ function fanfilmRetryTime(seconds)
     return seconds < 60 ? T('{n} s', {n: seconds}) : T('{n} min', {n: Math.ceil(seconds / 60)});
 }
 
+// The failure of a request (its rejection, `fanfilmRequest()`): 'insecure' (a page of http://: no WebCrypto, `fanfilmSubtle()`, the
+// request is not signed), 'blocked' by Tampermonkey (its answer without a status and an URL: the
+// address not allowed in its tab - ignored, forbidden once), 'blocked-always' (forbidden for good, not in `@connect`), else 'no-answer'
+// (a Kodi off, a wrong address, a Kodi hanging), 'seal' (a failed check of the connection: `fanfilmCheckErrors`), 'script' (an error of this
+// script: its message told).
+function fanfilmFailure(err)
+{
+    if (err && typeof err.status !== 'number' && err.message === 'insecure')
+        return 'insecure';
+    if (err && typeof err.status !== 'number' && fanfilmCheckErrors.includes(err.message))
+        return 'seal';
+    if (err && typeof err.status !== 'number' && typeof err.message === 'string' && !['timeout', 'no connection'].includes(err.message))
+        return 'script';
+    if (!err || typeof err.status !== 'number' || err.status !== 0 || err.finalUrl)
+        return 'no-answer';
+    return /not permitted|permanently|@connect list/.test(err.error || '') ? 'blocked-always' : 'blocked';
+}
+
+// The message of a failure (`fanfilmFailure()`; `error`: the message of an error of the script); '' none (another status).
+function fanfilmFailureText(failure, error = '')
+{
+    return {
+        'no-answer': T('Kodi does not answer'),
+        insecure: T('Open the site by https:// - the script does not work on http://'),
+        script: T('Script error: {error}', {error: error}),
+        seal: T('The connection with Kodi failed its check: click Connect to pair again.'),
+        blocked: T('Tampermonkey blocked the connection with Kodi.'),
+        'blocked-always': T('Tampermonkey blocks this address: allow it in the script settings (XHR security).'),
+    }[failure] || '';
+}
+
+// The message of a failed request: blocked by Tampermonkey (`fanfilmFailure()`), else refused (`fanfilmRefusal()`).
+function fanfilmErrorText(err)
+{
+    const failure = fanfilmFailure(err);
+    return failure === 'no-answer' ? fanfilmRefusal(err && err.status, err && err.json) : fanfilmFailureText(failure, err.message);
+}
+
 // The message of a refused (`status`: 429 too many tries, a rejected address lately, 503 too many waiting - `json`: its `error`, the seconds
 // till a try can pass `retry`, none from an older FanFilm; another refusal) or failed (no status) request; `fallback`: of another refusal.
 function fanfilmRefusal(status, json, fallback = T('Kodi did not accept the request'))
 {
     const retry = json && json.retry;
     if (!status) {
-        return T('No connection with Kodi');
+        return T('Kodi does not answer');
     }
     if (!retry) {
         return status === 429 ? T('Too many failed attempts, try later') : fallback;
@@ -1036,7 +1167,7 @@ async function fanfilmPairByCode()
     try {
         const agreement = await fanfilmAgree(host);
         const answer = await fanfilmRequest({host: host}, "POST", "/pair/code", {code: code, client: 'script', name: fanfilmDeviceName()},
-                                            true, agreement);
+                                            true, agreement, fanfilmAskTimeout);
         if (answer.status === 200) {
             fanfilmRoot.getElementById("ff-pair-code").value = '';
             fanfilmUpdateButtons();
@@ -1045,7 +1176,7 @@ async function fanfilmPairByCode()
             fanfilmMessage('error', `❌ ${fanfilmRefusal(answer.status, answer.json, T('Wrong or expired code'))}`);
         }
     } catch (err) {
-        fanfilmMessage('error', `❌ ${fanfilmRefusal(err.status, err.json)}`);
+        fanfilmMessage('error', `❌ ${fanfilmErrorText(err)}`);
     }
 }
 
@@ -1060,7 +1191,7 @@ async function fanfilmPairByRequest()
     try {
         const agreement = await fanfilmAgree(host);
         const answer = await fanfilmRequest({host: host}, "POST", "/pair/request", {client: 'script', name: fanfilmDeviceName()},
-                                            true, agreement);
+                                            true, agreement, fanfilmAskTimeout);
         if (!current()) {
             if (req.stopped && answer.status === 200 && answer.json && answer.json.id) {
                 fanfilmWithdraw(host, answer.json);  // ended (cancelled, replaced) before Kodi told its ID: withdrawn now
@@ -1105,7 +1236,7 @@ async function fanfilmPairByRequest()
     } catch (err) {
         console.error('[FanFilm] Pairing request:', err);
         if (current()) {  // refused (the key agreement: 403, 429) or no answer: the panel gone
-            fanfilmMessage('error', `❌ ${fanfilmRefusal(err.status, err.json)}`);
+            fanfilmMessage('error', `❌ ${fanfilmErrorText(err)}`);
             fanfilmHidePairing();
         }
     }
@@ -1118,7 +1249,8 @@ function fanfilmServerPage()
 {
     fanfilmKeptTexts();  // the question in the language of a Kodi known, never of the page asking
     window.addEventListener('fanfilm-ping', () => {
-        window.dispatchEvent(new CustomEvent('fanfilm-pong', {detail: JSON.stringify({version: GM_info.script.version})}));
+        // from the document (bubbling to the window of the page): the window of a sandbox of the script dispatches no event to the page
+        document.dispatchEvent(new CustomEvent('fanfilm-pong', {detail: JSON.stringify({version: GM_info.script.version}), bubbles: true}));
     });
     window.addEventListener('fanfilm-pair-script', (e) => {
         if (!fanfilmTakeAccess(e.detail))
@@ -1183,7 +1315,7 @@ function fanfilmUpdateNetmirrorOtp()
     const data = {host: 'netmirror.gg', cookies: [{name: 'otp_code', value: digits.join('')}]};
     fanfilmRequest(target, "POST", "/cookies", data).then(
         answer => answer.status === 200 ? fanfilmMessage('success', `✅ ${T('Sent to Kodi')}`) : fanfilmMessage('error', `❌ ${T('No access - connect with Kodi')}`),
-        () => fanfilmMessage('error', `❌ ${T('Sending error!')}`));
+        err => fanfilmMessage('error', `❌ ${fanfilmErrorText(err)}`));  // e.g. a page of http://: the site by https://
     return true;
 }
 
@@ -1211,9 +1343,18 @@ function fanfilmFailed(host_site)
     return !!host_site && host_site.status === 'error';
 }
 
+// True if the last sending of the cookies of this site to a target waits for the user (`host_site`): refused by Tampermonkey ("Try
+// again"), a failed check ("Connect"); not sent in the background.
+function fanfilmWaitsForUser(host_site)
+{
+    return !!host_site && fanfilmUserStatuses.includes(host_site.status);
+}
+
 // Send the cookies when they changed for a target sent to.
 async function fanfilmUpdate(options)
 {
+    if (fanfilmInsecure)
+        return;  // a page of http://: told once, "Send" tries again
     if (!options) {
         options = {};
     }
@@ -1222,7 +1363,7 @@ async function fanfilmUpdate(options)
     const [sites, site, host_site] = fanfilmLoadSites();
     let should_send = false;
     for (const target of fanfilmEnabledTargets()) {
-        if (fanfilmShouldSend(site.hosts[target.host], new_hash)) {
+        if (!fanfilmWaitsForUser(site.hosts[target.host]) && fanfilmShouldSend(site.hosts[target.host], new_hash)) {
             should_send = true;
             break;
         }
@@ -1235,7 +1376,8 @@ async function fanfilmUpdate(options)
 if (typeof module === 'object' && module.exports) {  // the tests (node)
     module.exports = {fanfilmHostPort, fanfilmHostLabel, fanfilmMigrateTargets, fanfilmUpsertTarget, fanfilmSignature, fanfilmForgetOldAccess,
                       fanfilmHkdf, fanfilmDeviceKey, fanfilmPairingKey, fanfilmSeal, fanfilmUnseal, fanfilmStamp, fanfilmLogout,
-                      fanfilmLocalTarget, fanfilmStatusIcon, fanfilmRefusal, fanfilmShouldSend, fanfilmFailed, fanfilmSetLast,
+                      fanfilmLocalTarget, fanfilmStatusIcon, fanfilmRefusal, fanfilmFailure, fanfilmErrorText, fanfilmShouldSend, fanfilmFailed,
+                      fanfilmWaitsForUser, fanfilmPairStatuses, fanfilmSubtle, fanfilmSetLast,
                       fanfilmLastStatus, fanfilmTargets, fanfilmHomeHost, fanfilmServerPage};
 } else if (fanfilmOnServerPage) {
     fanfilmServerPage();
