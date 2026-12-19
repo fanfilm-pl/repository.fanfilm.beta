@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FanFilm
 // @namespace    http://tampermonkey.net/
-// @version      0.2.20261210.2
+// @version      0.2.20261216.0
 // @description  Web service
 // @author       kpl-team
 // @match        http*://imdb.com/*
@@ -12,6 +12,7 @@
 // @match        http*://filman.cc/*
 // @match        http*://netmirror.gg/tv*
 // @match        http*://p.111477.xyz/*
+// @match        http*://www.rivestream.app/*
 // @include      http://*:8663/*
 // @include      https://*:8663/*
 // @noframes
@@ -31,6 +32,8 @@
 // ==/UserScript==
 
 const fanfilmDefaultPort = 8663;
+// The mark of the channel of the script (beta, dev, zip; none: stable), set by FanFilm serving it (lib/service/web_server.py: `modify_js()`).
+const fanfilmChannel = 'beta';
 // X25519 of the key agreement of a pairing (tweetnacl, `@require`; the tests: web/mod/nacl.min.js, the same file).
 const fanfilmNacl = typeof nacl !== 'undefined' ? nacl : (typeof require === 'function' ? require('./nacl.min.js') : null);
 const fanfilmEncoder = new TextEncoder();
@@ -1440,6 +1443,14 @@ if (typeof module === 'object' && module.exports) {  // the tests (node)
           flex: 1;
           cursor: pointer;
         }
+        #ff-channel {  /* the mark of the channel: out of the flow, the title stays centered */
+          position: absolute;
+          right: .5ex;
+          font-size: 0.75em;
+          font-weight: normal;
+          opacity: 0.5;
+          pointer-events: none;  /* a click goes to the title */
+        }
         label {
           display: block;
           margin-bottom: 2px;
@@ -1589,6 +1600,7 @@ if (typeof module === 'object' && module.exports) {  // the tests (node)
         <div id="ff-header">
           <span id="ff-drag-handle">⋮</span>
           <span id="ff-title">⚙️ FanFilm</span>
+          <span id="ff-channel"></span>
         </div>
         <div id="ff-body" style="display:none;">
           <div id="ff-targets-head">
@@ -1624,6 +1636,7 @@ if (typeof module === 'object' && module.exports) {  // the tests (node)
 
     const ffPanel = fanfilmRoot.getElementById("ff-panel");
     const ffTitle = fanfilmRoot.getElementById("ff-title");
+    fanfilmRoot.getElementById("ff-channel").textContent = fanfilmChannel;
     const ffDragHandle = fanfilmRoot.getElementById("ff-drag-handle");
     const ffBody = fanfilmRoot.getElementById("ff-body");
     const ffSend = fanfilmRoot.getElementById("ff-send");
